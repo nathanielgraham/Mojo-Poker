@@ -6,15 +6,24 @@ with 'FB::Poker';
 use feature qw(state);
 
 #use DBI;
+use FB::Compat::Timer;
 use FB::Db;
 use SQL::Abstract;
 use Mojo::JSON qw(j);
-use Digest::SHA qw(hmac_sha1_hex hmac_sha256);
+use Digest::SHA qw(hmac_sha256);
+use Crypt::Eksblowfish::Bcrypt qw(bcrypt en_base64);
 use FB::Poker;
 use FB::Chat;
 use FB::Login;
 use FB::Login::WebSocket;
+use FB::Login::WebSocket::Mock;
 use FB::User;
+use FB::Poker::Strategy::Manager;
+use FB::Poker::Strategy::Evaluator::Holdem;
+use FB::Poker::Strategy::Evaluator::Omaha;
+use FB::Poker::Strategy::Evaluator::OmahaHiLo;
+use FB::Poker::Strategy::Evaluator::Draw;
+use FB::Session::Manager;
 use Time::Piece;
 use Time::Seconds;
 use MIME::Base64;
@@ -40,12 +49,12 @@ sub _build_prize_timer {
     $t += 24 * 60 * 60;
 
     my $seconds = $t - localtime;
-    return EV::timer $seconds, 0, sub {
+    return FB::Compat::Timer::timer($seconds, 0, sub {
         $self->prize_timer( $self->_build_prize_timer );
         $self->db->reset_leaders;
         $self->_update_all_logins;
         $self->_notify_leaders;
-    };
+    });
 }
 
 has 'news' => (
@@ -95,6 +104,38 @@ has 'db' => (
 sub _build_db {
     my $self = shift;
     return FB::Db->new;
+}
+
+has 'strategy_manager' => (
+    is      => 'rw',
+    isa     => sub { die "Not a FB::Poker::Strategy::Manager" unless $_[0]->isa('FB::Poker::Strategy::Manager') },
+    builder => '_build_strategy_manager',
+);
+
+sub _build_strategy_manager {
+    my $self = shift;
+    my $manager = FB::Poker::Strategy::Manager->new;
+    
+    # Register evaluators for different game variants
+    # Requirement 2.4: Load appropriate evaluation rules for each variant
+    $manager->register_evaluator('holdem', FB::Poker::Strategy::Evaluator::Holdem->new);
+    $manager->register_evaluator('omaha', FB::Poker::Strategy::Evaluator::Omaha->new);
+    $manager->register_evaluator('omahahilo', FB::Poker::Strategy::Evaluator::OmahaHiLo->new);
+    $manager->register_evaluator('draw', FB::Poker::Strategy::Evaluator::Draw->new);
+    
+    return $manager;
+}
+
+# Requirements: 10.1, 10.2
+has 'session_manager' => (
+    is      => 'rw',
+    isa     => sub { die "Not a FB::Session::Manager" unless $_[0]->isa('FB::Session::Manager') },
+    builder => '_build_session_manager',
+);
+
+sub _build_session_manager {
+    my $self = shift;
+    return FB::Session::Manager->new(fb => $self);
 }
 
 has 'login_list' => (
@@ -260,10 +301,8 @@ sub validate {
         }
     }
 
-    # hash password
-    $opts->{password} = hmac_sha1_hex( $opts->{password}, $self->secret )
-      if $opts->{password};
-
+    # Note: Password hashing is done in register(), not here
+    # validate() only performs format checks, not transformations
     return $opts;
 }
 
@@ -409,6 +448,20 @@ sub _guest_login {
     my ( $self, $opts ) = @_;
     my $login = $self->_new_login($opts);
     return unless $login;
+    
+    # Create a guest user with starting chips immediately on connect
+    my $guest_opts = { chips => 400, invested => 400 };
+    my $user = $self->db->new_user($guest_opts);
+    
+    # Error handling - return undef if user creation failed
+    unless ($user) {
+        warn "Failed to create guest user: database error";
+        return;
+    }
+    
+    $login->user($user);
+    $self->user_map->{ $login->user->id } = $login->id;
+    
     $self->join_channel( $login, { channel => 'main' } );
 
     #$self->login_list->{ $login->id } = $login;
@@ -418,12 +471,35 @@ sub _guest_login {
 sub guest_login {
     my ( $self, $login ) = @_;
 
+    # Create a guest user with starting chips if not already logged in
+    unless ( $login->has_user ) {
+        my $guest_opts = { chips => 400, invested => 400 };
+        my $user = $self->db->new_user($guest_opts);
+        
+        # Error handling - send error response if user creation failed
+        unless ($user) {
+            warn "Failed to create guest user: database error";
+            $login->send(['guest_login', {
+                success => 0,
+                error => 'user_creation_failed',
+                message => 'Unable to create guest account. Please try again.'
+            }]);
+            return;
+        }
+        
+        $login->user($user);
+        $self->user_map->{ $login->user->id } = $login->id;
+    }
+
     $self->login_list->{ $login->id } = $login;
     $login->send(
         [
             'guest_login',
             {
+                success  => 1,
                 login_id => $login->id,
+                user_id  => $login->user->id,
+                chips    => $self->db->fetch_chips( $login->user->id ),
                 timer    => int( $self->prize_timer->remaining ),
             }
         ]
@@ -434,6 +510,27 @@ sub guest_login {
     $self->_notify_logins();
     $login->send(
         [ 'notify_leaders', { leaders => $self->db->fetch_leaders } ] );
+}
+
+sub _bcrypt_hash {
+    my ($self, $plaintext) = @_;
+    # Generate bcrypt hash with cost factor 12
+    # Salt format: $2a$12$<22 base64 chars>
+    my $cost = 12;
+    my $salt_bytes = '';
+    for (1..16) {
+        $salt_bytes .= chr(int(rand(256)));
+    }
+    my $salt = sprintf('$2a$%02d$%s', $cost, en_base64($salt_bytes));
+    return bcrypt($plaintext, $salt);
+}
+
+sub _bcrypt_verify {
+    my ($self, $plaintext, $stored_hash) = @_;
+    return unless $stored_hash && $plaintext;
+    # bcrypt() with the stored hash as salt will produce the same hash if password matches
+    my $check_hash = bcrypt($plaintext, $stored_hash);
+    return $check_hash eq $stored_hash;
 }
 
 sub register {
@@ -451,8 +548,26 @@ sub register {
         return;
     }
 
+    # Hash password with bcrypt before storing (cost 12)
+    if ($opts->{password}) {
+        $opts->{password} = $self->_bcrypt_hash($opts->{password});
+    }
+
     # add user
-    $login->user( $self->db->new_user($opts) );
+    my $user = $self->db->new_user($opts);
+    
+    # Error handling - send error response if user creation failed
+    unless ($user) {
+        warn "Failed to create registered user: database error";
+        $response->[1] = {
+            success => 0,
+            message => 'Registration failed. Please try again.'
+        };
+        $login->send($response);
+        return;
+    }
+    
+    $login->user($user);
     $self->user_map->{ $login->user->id } = $login->id;
 
     #$login->user->db( $self->db );
@@ -522,7 +637,6 @@ sub _update_all_logins {
         $log->send(["login_update", { %{ $log_info } } ]); 
     }
 }
-
 
 sub _fetch_login_info {
     my ( $self, $login ) = @_;
@@ -637,6 +751,11 @@ sub _login {
     #$login->user(FB::User->new(%$user_opts));
     #$self->user_map->{ $login->user->id } = $login->id;
 
+    # Requirements: 10.1, 10.2 - Check for reconnection within grace period
+    if ($self->session_manager->is_disconnected($login->id)) {
+        $self->session_manager->on_reconnect($login);
+    }
+
     # logout any old connections
     my $old_login_id = $self->user_map->{ $login->user->id };
     my $old_login = $self->login_list->{$old_login_id} if $old_login_id;
@@ -680,7 +799,12 @@ sub _login {
 
 sub login {
     my ( $self, $login, $opts ) = @_;
-    my $user = $self->db->fetch_user($opts);
+    
+    # Extract plaintext password before fetching user
+    my $plaintext_password = $opts->{password};
+    
+    # Fetch user by username only (not password - we verify separately)
+    my $user = $self->db->fetch_user({ username => $opts->{username} });
 
     unless (ref $user eq 'FB::User') {
        $login->send(["login_res", { success => 0, reason => "No such user" }]);
@@ -688,10 +812,15 @@ sub login {
        return;
     }
 
+    # Verify password using bcrypt comparison
+    unless ($self->_bcrypt_verify($plaintext_password, $user->password)) {
+       $login->send(["login_res", { success => 0, reason => "Invalid password" }]);
+       $self->logout($login);
+       return;
+    }
+
     $login->user($user);
     $self->_login($login);
-
-    #$self->_login( $login, $opts, { username => 1, password => 1 } );
 }
 
 sub login_book {
@@ -776,6 +905,17 @@ sub logout_user {
 
 sub _cleanup {
     my ( $self, $login ) = @_;
+
+    # Requirements: 10.1, 10.2 - Handle disconnection with grace period
+    # Try to save session for reconnection
+    my $session_saved = $self->session_manager->on_disconnect($login);
+    
+    # If session was saved, don't do full cleanup yet
+    if ($session_saved) {
+        # Only remove from login_list, keep everything else for reconnection
+        delete $self->login_list->{ $login->id };
+        return;
+    }
 
     # poker cleanup
     $self->_poker_cleanup($login);
@@ -938,13 +1078,121 @@ sub BUILD {
     $self->command( { %{ $self->command }, %{ $self->poker_command } } );
     $self->_create_channel( { channel => 'main' } );
     $self->cycle_event(
-        EV::timer 300,
-        300,
-        sub {
+        FB::Compat::Timer::timer(300, 300, sub {
             $self->cycle300;
-        }
+        })
     );
+
+    # Create test tables with house players on startup
+    $self->_create_test_tables();
+}
+
+sub _create_test_tables {
+    my $self = shift;
+
+    # Create a Texas Hold'em table
+    my $table_opts = {
+        table_id => $self->table_count + 1,
+        chair_count => 6,
+        game_class => 'holdem',
+        limit => 'NL',
+        small_blind => 1,
+        big_blind => 2,
+        auto_start => 1,
+        db => $self->db,
+        fb => $self,
+    };
+
+    my $table = $self->table_maker->ring_table($table_opts);
+    if ($table) {
+        $self->table_list->{ $table->table_id } = $table;
+        $self->table_count($self->table_count + 1);
+
+        # Add house players to the table
+        $self->_add_house_players($table);
+
+        $self->_notify_lobby(
+            [ 'notify_create_ring', $self->_fetch_table_opts($table) ]
+        );
+    }
+
+    # Create an Omaha table
+    $table_opts = {
+        table_id => $self->table_count + 1,
+        chair_count => 6,
+        game_class => 'omaha',
+        limit => 'PL',
+        small_blind => 1,
+        big_blind => 2,
+        auto_start => 1,
+        db => $self->db,
+        fb => $self,
+    };
+
+    $table = $self->table_maker->ring_table($table_opts);
+    if ($table) {
+        $self->table_list->{ $table->table_id } = $table;
+        $self->table_count($self->table_count + 1);
+
+        # Add house players to the table
+        $self->_add_house_players($table);
+
+        $self->_notify_lobby(
+            [ 'notify_create_ring', $self->_fetch_table_opts($table) ]
+        );
+    }
+}
+
+sub _add_house_players {
+    my ($self, $table) = @_;
+
+    # Get house players from database
+    my $house_player1 = $self->db->fetch_user({username => 'HousePlayer1'});
+    my $house_player2 = $self->db->fetch_user({username => 'HousePlayer2'});
+
+    if ($house_player1) {
+        # Create proper mock WebSocket object for house player
+        my $mock_ws = FB::Login::WebSocket::Mock->new(
+            remote_address => '127.0.0.1'
+        );
+
+        # Create house login with mock WebSocket
+        my $house_login1 = FB::Login::WebSocket->new({
+            id => 'house1_' . $table->table_id,
+            websocket => $mock_ws,
+            db => $self->db,
+        });
+        $house_login1->user($house_player1);
+        $self->login_list->{$house_login1->id} = $house_login1;
+
+        # Join the table with chips
+        $table->join($house_login1, {
+            chair => 0,
+            chips => 200,
+        });
+    }
+
+    if ($house_player2) {
+        # Create proper mock WebSocket object for house player
+        my $mock_ws = FB::Login::WebSocket::Mock->new(
+            remote_address => '127.0.0.1'
+        );
+
+        # Create house login with mock WebSocket
+        my $house_login2 = FB::Login::WebSocket->new({
+            id => 'house2_' . $table->table_id,
+            websocket => $mock_ws,
+            db => $self->db,
+        });
+        $house_login2->user($house_player2);
+        $self->login_list->{$house_login2->id} = $house_login2;
+
+        # Join the table with chips
+        $table->join($house_login2, {
+            chair => 1,
+            chips => 200,
+        });
+    }
 }
 
 1;
-

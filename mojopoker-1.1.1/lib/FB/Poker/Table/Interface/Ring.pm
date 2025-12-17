@@ -103,7 +103,8 @@ around 'join' => sub {
     return $r;
   }
 
-  my $balance = $self->db->fetch_chips( $login->user->id ) || 0;
+  my $user_id = $login->user->id;
+  my $balance = $self->db->fetch_chips( $user_id ) || 0;
   #my $balance = $login->user->fetch_chips || 0;
   my $debit = $opts->{chips};
   
@@ -258,6 +259,17 @@ sub _timesup_action {
     $chair->stand_flag(1);
   }
 }
+
+# Hook to check for house player actions after new action begins
+# Requirements: 4.1, 4.2 - Integrate strategy with game engine
+after 'begin_new_action' => sub {
+  my $self = shift;
+  
+  # Check if we have FB instance and trigger house player action if needed
+  if ($self->fb) {
+    $self->fb->check_house_player_action($self);
+  }
+};
 
 sub wait {
   my ( $self, $login ) = @_;
